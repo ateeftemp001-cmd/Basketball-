@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Canvas
@@ -33,8 +34,7 @@ import kotlin.math.abs
 class DunkOverlayService : Service() {
 
     companion object {
-        @Volatile
-        var isRunning = false
+        val isRunning = MutableStateFlow(false)
     }
 
     private lateinit var wm: WindowManager
@@ -126,7 +126,7 @@ class DunkOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        isRunning = true
+        isRunning.value = true
         startAsForeground()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
@@ -335,7 +335,7 @@ class DunkOverlayService : Service() {
     }
 
     override fun onDestroy() {
-        isRunning = false
+        isRunning.value = false
         isAutoMode = false
         uiHandler.removeCallbacks(scanLoop)
         worker.shutdownNow()
