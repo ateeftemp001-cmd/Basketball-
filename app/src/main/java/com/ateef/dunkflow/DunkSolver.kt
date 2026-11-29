@@ -32,8 +32,8 @@ object DunkSolver {
     fun analyze(bmp: Bitmap, bombMargin: Float): SolveResult {
         val w = bmp.width
         val h = bmp.height
-        val minY = (h * 0.12f).toInt()
-        val maxY = (h * 0.88f).toInt()
+        val minY = (h * 0.13f).toInt()
+        val maxY = (h * 0.87f).toInt()
         val bandH = maxY - minY
         if (bandH <= 20 || w <= 40) return SolveResult(null, emptyList(), emptyList(), emptyList())
 
@@ -45,12 +45,21 @@ object DunkSolver {
         val greenPts = ArrayList<PointF>(256)
         val darkPts = ArrayList<PointF>(256)
 
+        val scoreHudMaxX = (w * 0.30f).toInt()
+        val scoreHudMaxY = (h * 0.23f).toInt()
+
         var row = 0
         while (row < bandH) {
             val rowOffset = row * w
-            val screenY = (minY + row).toFloat()
+            val screenY = minY + row
             var x = 20
             while (x < w - 20) {
+                // Skip top-left score digits (0 / 150 POINTS) so they never trigger false bombs
+                if (x < scoreHudMaxX && screenY < scoreHudMaxY) {
+                    x += step
+                    continue
+                }
+
                 val p = pixels[rowOffset + x]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
@@ -62,60 +71,63 @@ object DunkSolver {
                     continue
                 }
 
-                // Orange / red-orange basketball & active hoop rims
-                if (r > 165 && g in 40..175 && b < 110 && (r - g) > 35 && (r - b) > 85) {
-                    warmPts.add(PointF(x.toFloat(), screenY))
+                // Pure orange ball & hoop rim (r - g > 55 excludes yellow stars)
+                if (r > 175 && g in 45..165 && b < 105 && (r - g) > 55 && (r - b) > 95) {
+                    warmPts.add(PointF(x.toFloat(), screenY.toFloat()))
                 } else if (g > 165 && r < 145 && b in 85..185 && (g - r) > 35) {
                     // Scored green hoop
-                    greenPts.add(PointF(x.toFloat(), screenY))
-                } else if (r < 78 && g < 85 && b < 92) {
+                    greenPts.add(PointF(x.toFloat(), screenY.toFloat()))
+                } else if (r < 75 && g < 82 && b < 88) {
                     // Dark charcoal bomb body
-                    darkPts.add(PointF(x.toFloat(), screenY))
+                    darkPts.add(PointF(x.toFloat(), screenY.toFloat()))
                 }
                 x += step
             }
             row += step
         }
 
-        val warmClusters = clusterPoints(warmPts, distX = 68f, distY = 34f, minCount = 3)
+        // Wide horizontal merge (distX = 115f) keeps left & right sides of a hoop rim as ONE center
+        val warmClusters = clusterPoints(warmPts, distX = 115f, distY = 26f, minCount = 3)
         var ball: PointF? = null
-        val hoops = ArrayList<PointF>()
+        val allHoops = ArrayList<PointF>()
 
         for (c in warmClusters) {
             val spanX = c.maxX - c.minX
             val spanY = c.maxY - c.minY
-            if (spanX in 20f..85f && spanY in 18f..85f) {
+            if (spanX in 22f..82f && spanY in 20f..82f) {
                 if (ball == null || c.cy < ball.y) {
                     ball = PointF(c.cx, c.cy)
                 }
-            } else if (spanX in 95f..310f && spanY in 8f..75f) {
-                hoops.add(PointF(c.cx, c.cy))
+            } else if (spanX in 95f..320f && spanY in 8f..72f) {
+                allHoops.add(PointF(c.cx, c.cy))
             }
         }
 
         if (ball == null && greenPts.isNotEmpty()) {
-            val gClusters = clusterPoints(greenPts, distX = 75f, distY = 36f, minCount = 3)
+            val gClusters = clusterPoints(greenPts, distX = 115f, distY = 28f, minCount = 3)
             val topGreen = gClusters.minByOrNull { it.cy }
-            if (topGreen != null && (topGreen.maxX - topGreen.minX) in 95f..310f) {
+            if (topGreen != null && (topGreen.maxX - topGreen.minX) in 95f..320f) {
                 ball = PointF(topGreen.cx, topGreen.maxY + 14f)
             }
         }
 
-        val targetHoops = if (ball != null) {
-            hoops.filter { it.y > ball.y + 45f }.sortedBy { it.y }
+        // Target ONLY the single immediate next hoop below the ball (saves ink & prevents EMPTY)
+        val nextHoop = if (ball != null) {
+            allHoops.filter { it.y > ball.y + 55f }.minByOrNull { it.y }
         } else {
-            hoops.sortedBy { it.y }
+            allHoops.minByOrNull { it.y }
         }
 
-        val bombClusters = clusterPoints(darkPts, distX = 55f, distY = 45f, minCount = 4)
+        val bombClusters = clusterPoints(darkPts, distX = 55f, distY = 45f, minCount = 5)
         val bombs = bombClusters.filter {
             val sx = it.maxX - it.minX
             val sy = it.maxY - it.minY
-            sx in 24f..115f && sy in 24f..115f
+            sx in 26f..110f && sy in 26f..110f
         }.map { PointF(it.cx, it.cy) }
 
-        val route = buildRoute(ball, targetHoops, bombs, w.toFloat(), bombMargin)
-        return SolveResult(ball, targetHoops, bombs, route)
+        val targetList = listOfNotNull(nextHoop)
+        val route = buildSingleHoopRoute(ball, nextHoop, bombs, w.toFloat(), bombMargin)
+        return SolveResult(ball, targetList, bombs, route)
     }
 
     private fun clusterPoints(pts: List<PointF>, distX: Float, distY: Float, minCount: Int): List<Cluster> {
@@ -143,40 +155,32 @@ object DunkSolver {
         return out.filter { it.count >= minCount }
     }
 
-    private fun buildRoute(
+    private fun buildSingleHoopRoute(
         ball: PointF?,
-        hoops: List<PointF>,
+        hoop: PointF?,
         bombs: List<PointF>,
         screenW: Float,
         bombMargin: Float
     ): List<PointF> {
-        if (ball == null || hoops.isEmpty()) return emptyList()
+        if (ball == null || hoop == null) return emptyList()
 
-        val waypoints = ArrayList<PointF>()
-        var curr = PointF(ball.x, ball.y + 32f)
-        waypoints.add(curr)
+        val start = PointF(ball.x, ball.y + 32f)
+        val end = PointF(hoop.x, hoop.y - 22f)
 
-        for (i in hoops.indices) {
-            val h = hoops[i]
-            val target = PointF(h.x, if (i == hoops.lastIndex) h.y - 22f else h.y + 10f)
-
-            val blocker = bombs.firstOrNull { b ->
-                b.y in (curr.y - 25f)..(target.y + 35f) &&
-                    pointToSegmentDist(b.x, b.y, curr.x, curr.y, target.x, target.y) < bombMargin
-            }
-
-            if (blocker != null) {
-                val leftX = (blocker.x - bombMargin - 16f).coerceAtLeast(55f)
-                val rightX = (blocker.x + bombMargin + 16f).coerceAtMost(screenW - 55f)
-                val safeX = if (abs(rightX - blocker.x) >= abs(blocker.x - leftX)) rightX else leftX
-                val midY = ((curr.y + target.y) * 0.5f).coerceIn(curr.y + 20f, target.y - 20f)
-                waypoints.add(PointF(safeX, midY))
-            }
-
-            waypoints.add(target)
-            curr = target
+        val blocker = bombs.firstOrNull { b ->
+            b.y in (start.y - 25f)..(end.y + 35f) &&
+                pointToSegmentDist(b.x, b.y, start.x, start.y, end.x, end.y) < bombMargin
         }
-        return waypoints
+
+        if (blocker != null) {
+            val leftX = (blocker.x - bombMargin - 16f).coerceAtLeast(55f)
+            val rightX = (blocker.x + bombMargin + 16f).coerceAtMost(screenW - 55f)
+            val safeX = if (abs(rightX - blocker.x) >= abs(blocker.x - leftX)) rightX else leftX
+            val midY = ((start.y + end.y) * 0.5f).coerceIn(start.y + 20f, end.y - 20f)
+            return listOf(start, PointF(safeX, midY), end)
+        }
+
+        return listOf(start, end)
     }
 
     private fun pointToSegmentDist(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {

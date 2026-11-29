@@ -196,7 +196,7 @@ class DunkOverlayService : Service() {
         isDrawing = true
         statusText.text = "DRAW!"
         val ok = acc.drawRampPath(route, durationMs = 140L) {
-            val cooldown = if (fromAuto) 950L else 250L
+            val cooldown = if (fromAuto) 1350L else 250L
             uiHandler.postDelayed({
                 isDrawing = false
                 if (!isAutoMode) statusText.text = "READY"
