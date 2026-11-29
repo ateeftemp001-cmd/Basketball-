@@ -1,0 +1,6 @@
+{
+  "name": "DunkFlowBot",
+  "description": "Automated visual solver and ramp-drawer accessibility overlay for Dunk Flow with bomb avoidance, moving hoop prediction, and bonus star routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

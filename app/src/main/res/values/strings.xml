@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">DunkFlowBot</string>
+    <string name="accessibility_service_description">Captures gameplay frames and draws smooth bomb-safe ramps for Dunk Flow.</string>
+</resources>
