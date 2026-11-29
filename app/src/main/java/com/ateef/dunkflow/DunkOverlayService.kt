@@ -51,12 +51,19 @@ class DunkOverlayService : Service() {
     @Volatile private var isScanning = false
     private var isTurbo = true
     private var bombMargin = 105f
-    private var dropOffset = 90f
+    private var dropOffset = 85f
 
     private var currentSolve: DunkSolver.SolveResult? = null
     private var lastBallX = -1f
     private var lastBallY = -1f
     private var stableHits = 0
+
+    // Single-shot-per-hoop lock so bot NEVER draws 2-3 overlapping lines while ball is rolling
+    private var shotLockBallX = -1f
+    private var shotLockBallY = -1f
+    private var shotLockHoopY = -1f
+    private var shotLockInk = 100
+    private var shotLockTimeMs = 0L
 
     private val scanLoop = object : Runnable {
         override fun run() {
@@ -96,28 +103,63 @@ class DunkOverlayService : Service() {
                             currentSolve = res
                             hudCanvas.invalidate()
 
+                            if (!res.isGameplay) {
+                                statusText.text = "NO GAME"
+                                stableHits = 0
+                                shotLockTimeMs = 0L
+                                if (isAutoMode) uiHandler.postDelayed(this, 220L)
+                                return@post
+                            }
+
                             val ball = res.ball
+                            val hoop = res.hoops.firstOrNull()
+
+                            // Release shot lock if dunk/scroll happened (new ball/hoop Y or ink refilled)
+                            if (shotLockTimeMs > 0L) {
+                                val elapsed = System.currentTimeMillis() - shotLockTimeMs
+                                val dunkedOrScrolled = (ball != null && abs(ball.y - shotLockBallY) > 65f) ||
+                                    (hoop != null && abs(hoop.y - shotLockHoopY) > 65f) ||
+                                    (res.inkPercent - shotLockInk >= 20)
+                                if (dunkedOrScrolled || elapsed > 2300L) {
+                                    shotLockTimeMs = 0L
+                                } else {
+                                    statusText.text = "INK ${res.inkPercent}%"
+                                    if (isAutoMode) uiHandler.postDelayed(this, 120L)
+                                    return@post
+                                }
+                            }
+
                             when {
+                                res.inkPercent < 14 -> {
+                                    statusText.text = "INK LOW"
+                                    stableHits = 0
+                                }
                                 ball == null -> {
                                     statusText.text = "NO BALL"
                                     stableHits = 0
                                 }
-                                res.hoops.isEmpty() -> {
+                                hoop == null -> {
                                     statusText.text = "NO HOOP"
                                     stableHits = 0
                                 }
                                 res.route.size >= 2 -> {
-                                    val neededHits = if (isTurbo) 1 else 2
+                                    // 2 frames allow moving hoop velocity (vx, vy) to lock accurately
+                                    val neededHits = 2
                                     if (abs(ball.x - lastBallX) <= 10f && abs(ball.y - lastBallY) <= 10f) {
                                         stableHits++
                                     } else {
                                         lastBallX = ball.x
                                         lastBallY = ball.y
-                                        stableHits = if (isTurbo) 1 else 0
+                                        stableHits = 1
                                     }
-                                    statusText.text = "LOCK $stableHits/$neededHits"
+                                    statusText.text = "I:${res.inkPercent}% $stableHits/$neededHits"
                                     if (stableHits >= neededHits) {
                                         stableHits = 0
+                                        shotLockBallX = ball.x
+                                        shotLockBallY = ball.y
+                                        shotLockHoopY = hoop.y
+                                        shotLockInk = res.inkPercent
+                                        shotLockTimeMs = System.currentTimeMillis()
                                         triggerDraw(res.route, fromAuto = true)
                                         return@post
                                     }
@@ -181,7 +223,7 @@ class DunkOverlayService : Service() {
     private fun startAsForeground() {
         val channelId = "dunk_flow_fast_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(channelId, "Dunk Flow Turbo Solver", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(channelId, "Dunk Flow Smart Solver", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
         }
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -191,8 +233,8 @@ class DunkOverlayService : Service() {
             Notification.Builder(this)
         }
         val notif = builder
-            .setContentTitle("DunkFlowBot Turbo Active")
-            .setContentText("High-speed auto ramp solver")
+            .setContentTitle("DunkFlowBot Smart Active")
+            .setContentText("Ink-aware & moving-hoop solver")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
 
@@ -208,13 +250,9 @@ class DunkOverlayService : Service() {
         if (isDrawing || route.size < 2) return
         isDrawing = true
         statusText.text = "DRAW!"
-        val strokeMs = if (isTurbo) 145L else 220L
+        val strokeMs = if (isTurbo) 145L else 210L
         val ok = acc.drawRampPath(route, durationMs = strokeMs) {
-            val cooldown = when {
-                !fromAuto -> 200L
-                isTurbo -> 720L
-                else -> 1150L
-            }
+            val cooldown = if (fromAuto) 450L else 200L
             uiHandler.postDelayed({
                 isDrawing = false
                 if (isAutoMode) {
@@ -227,6 +265,7 @@ class DunkOverlayService : Service() {
         }
         if (!ok) {
             isDrawing = false
+            shotLockTimeMs = 0L
             statusText.text = "RETRY"
             if (isAutoMode) uiHandler.postDelayed(scanLoop, 100L)
         }
@@ -287,6 +326,8 @@ class DunkOverlayService : Service() {
             isAutoMode = true
             stableHits = 0
             lastBallX = -1f
+            shotLockTimeMs = 0L
+            DunkSolver.resetTracking()
             autoBtn.text = "AUTO: ON"
             autoBtn.setBackgroundColor(Color.parseColor("#00C853"))
             autoBtn.setTextColor(Color.BLACK)
@@ -345,13 +386,13 @@ class DunkOverlayService : Service() {
             }
         }
 
-        val gapBtn = makeBtn("GAP 90", Color.parseColor("#0D9488"))
+        val gapBtn = makeBtn("GAP 85", Color.parseColor("#0D9488"))
         gapBtn.setOnClickListener {
             dropOffset = when (dropOffset.toInt()) {
-                75 -> 90f
-                90 -> 110f
-                110 -> 130f
-                else -> 75f
+                70 -> 85f
+                85 -> 105f
+                105 -> 125f
+                else -> 70f
             }
             gapBtn.text = "GAP ${dropOffset.toInt()}"
             hudCanvas.invalidate()
@@ -425,6 +466,7 @@ class DunkOverlayService : Service() {
 
         override fun onDraw(canvas: Canvas) {
             val res = currentSolve ?: return
+            if (!res.isGameplay) return
             res.ball?.let { canvas.drawCircle(it.x, it.y, 24f, ballPaint) }
             for (h in res.hoops) {
                 canvas.drawCircle(h.x, h.y, 32f, hoopPaint)
