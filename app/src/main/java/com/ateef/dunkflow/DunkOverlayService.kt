@@ -32,6 +32,11 @@ import kotlin.math.abs
 
 class DunkOverlayService : Service() {
 
+    companion object {
+        @Volatile
+        var isRunning = false
+    }
+
     private lateinit var wm: WindowManager
     private lateinit var hudCanvas: SolverCanvasView
     private lateinit var barView: LinearLayout
@@ -121,6 +126,7 @@ class DunkOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         startAsForeground()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
@@ -329,6 +335,7 @@ class DunkOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         isAutoMode = false
         uiHandler.removeCallbacks(scanLoop)
         worker.shutdownNow()
