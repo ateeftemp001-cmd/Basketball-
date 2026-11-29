@@ -11,10 +11,12 @@ object DunkSolver {
 
     data class SolveResult(
         val ball: PointF?,
-        val hoops: List<PointF>,
+        val hoop: PointF?,
         val bombs: List<PointF>,
         val route: List<PointF>,
-        val inkPercent: Int,
+        val hoopTrackMinX: Float,
+        val hoopTrackMaxX: Float,
+        val isMovingHoop: Boolean,
         val isGameplay: Boolean
     )
 
@@ -32,21 +34,14 @@ object DunkSolver {
     }
 
     private var reusablePixels: IntArray = IntArray(0)
-    private var inkPixels: IntArray = IntArray(0)
+    private var trackedHoopY = -1f
+    private var minSeenHoopX = 9999f
+    private var maxSeenHoopX = -1f
 
-    // Moving hoop velocity tracker (horizontal & vertical)
-    private var prevHoopX = -1f
-    private var prevHoopY = -1f
-    private var prevHoopTimeMs = 0L
-    private var smoothVx = 0f
-    private var smoothVy = 0f
-
-    fun resetTracking() {
-        prevHoopX = -1f
-        prevHoopY = -1f
-        prevHoopTimeMs = 0L
-        smoothVx = 0f
-        smoothVy = 0f
+    fun resetTrack() {
+        trackedHoopY = -1f
+        minSeenHoopX = 9999f
+        maxSeenHoopX = -1f
     }
 
     @Synchronized
@@ -57,11 +52,8 @@ object DunkSolver {
         val maxY = (h * 0.87f).toInt()
         val bandH = maxY - minY
         if (bandH <= 20 || w <= 40) {
-            return SolveResult(null, emptyList(), emptyList(), emptyList(), 0, false)
+            return SolveResult(null, null, emptyList(), emptyList(), 0f, 0f, false, false)
         }
-
-        // 1. Read bottom INK bar percentage (y: 90.5%..94.5%, x: 34%..64%)
-        val inkPercent = measureInkPercent(bmp, w, h)
 
         val needed = w * bandH
         if (reusablePixels.size < needed) {
@@ -70,7 +62,7 @@ object DunkSolver {
         val pixels = reusablePixels
         bmp.getPixels(pixels, 0, w, 0, minY, w, bandH)
 
-        // 2. Verify active Dunk Flow bright cream board (ignores Round Complete / Neon Armada screens)
+        // Verify bright Dunk Flow board background
         var bgSamples = 0
         var brightSamples = 0
         var sy = 20
@@ -91,8 +83,8 @@ object DunkSolver {
         }
         val isGameplay = bgSamples > 0 && (brightSamples.toFloat() / bgSamples) > 0.62f
         if (!isGameplay) {
-            resetTracking()
-            return SolveResult(null, emptyList(), emptyList(), emptyList(), inkPercent, false)
+            resetTrack()
+            return SolveResult(null, null, emptyList(), emptyList(), 0f, 0f, false, false)
         }
 
         val step = 8
@@ -119,13 +111,12 @@ object DunkSolver {
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
 
-                // Ignore our own cyan HUD overlay (#00E5FF)
+                // Ignore our own cyan HUD guide (#00E5FF)
                 if (r < 30 && g > 200 && b > 220) {
                     x += step
                     continue
                 }
 
-                // Pure orange ball & hoop rim
                 if (r > 175 && g in 45..165 && b < 105 && (r - g) > 55 && (r - b) > 95) {
                     warmPts.add(PointF(x.toFloat(), screenY.toFloat()))
                 } else if (g > 165 && r < 145 && b in 85..185 && (g - r) > 35) {
@@ -162,14 +153,27 @@ object DunkSolver {
             }
         }
 
-        val rawNextHoop = if (ball != null) {
+        val nextHoop = if (ball != null) {
             allHoops.filter { it.y > ball.y + 65f }.minByOrNull { it.y }
         } else {
             allHoops.minByOrNull { it.y }
         }
 
-        // 3. Predict horizontal & vertical moving hoop position
-        val predictedHoop = predictMovingHoop(rawNextHoop, ball, w.toFloat(), maxY.toFloat())
+        // Record moving hoop horizontal range so user sees its swing path
+        var moving = false
+        if (nextHoop != null) {
+            if (abs(nextHoop.y - trackedHoopY) > 55f) {
+                trackedHoopY = nextHoop.y
+                minSeenHoopX = nextHoop.x
+                maxSeenHoopX = nextHoop.x
+            } else {
+                minSeenHoopX = min(minSeenHoopX, nextHoop.x)
+                maxSeenHoopX = max(maxSeenHoopX, nextHoop.x)
+            }
+            moving = (maxSeenHoopX - minSeenHoopX) > 35f
+        } else {
+            resetTrack()
+        }
 
         val bombClusters = clusterPoints(darkPts, distX = 50f, distY = 45f, minCount = 4)
         val bombs = bombClusters.filter {
@@ -179,86 +183,8 @@ object DunkSolver {
             sx in 26f..110f && sy in 26f..110f && ratio in 0.65f..1.45f
         }.map { PointF(it.cx, it.cy) }
 
-        val targetList = listOfNotNull(predictedHoop)
-        val route = if (inkPercent >= 14) {
-            buildInkAwareRoute(ball, predictedHoop, bombs, w.toFloat(), bombMargin, dropOffset, inkPercent)
-        } else {
-            emptyList()
-        }
-
-        return SolveResult(ball, targetList, bombs, route, inkPercent, true)
-    }
-
-    private fun measureInkPercent(bmp: Bitmap, w: Int, h: Int): Int {
-        val barTop = (h * 0.905f).toInt()
-        val barBot = (h * 0.945f).toInt()
-        val barLeft = (w * 0.34f).toInt()
-        val barRight = (w * 0.63f).toInt()
-        val bw = barRight - barLeft
-        val bh = barBot - barTop
-        if (bw <= 10 || bh <= 4) return 100
-
-        val needed = bw * bh
-        if (inkPixels.size < needed) {
-            inkPixels = IntArray(needed)
-        }
-        bmp.getPixels(inkPixels, 0, bw, barLeft, barTop, bw, bh)
-
-        // Find the row with the maximum blue ink pixels inside the bottom pill
-        var bestBlueCols = 0
-        for (r in 0 until bh) {
-            val off = r * bw
-            var blueCols = 0
-            for (c in 0 until bw) {
-                val p = inkPixels[off + c]
-                val red = (p shr 16) and 0xFF
-                val green = (p shr 8) and 0xFF
-                val blue = p and 0xFF
-                if (blue > 185 && red < 115 && green in 70..175) {
-                    blueCols++
-                }
-            }
-            if (blueCols > bestBlueCols) bestBlueCols = blueCols
-        }
-        return ((bestBlueCols * 100f) / bw).toInt().coerceIn(0, 100)
-    }
-
-    private fun predictMovingHoop(
-        hoop: PointF?,
-        ball: PointF?,
-        screenW: Float,
-        maxY: Float
-    ): PointF? {
-        if (hoop == null) {
-            resetTracking()
-            return null
-        }
-        val now = System.currentTimeMillis()
-        val dt = (now - prevHoopTimeMs) / 1000f
-        if (prevHoopX >= 0f && dt in 0.04f..0.45f &&
-            abs(hoop.x - prevHoopX) < 160f && abs(hoop.y - prevHoopY) < 160f
-        ) {
-            val instVx = (hoop.x - prevHoopX) / dt
-            val instVy = (hoop.y - prevHoopY) / dt
-            smoothVx = if (abs(instVx) > 25f) smoothVx * 0.35f + instVx * 0.65f else 0f
-            smoothVy = if (abs(instVy) > 25f) smoothVy * 0.35f + instVy * 0.65f else 0f
-        } else {
-            smoothVx = 0f
-            smoothVy = 0f
-        }
-        prevHoopX = hoop.x
-        prevHoopY = hoop.y
-        prevHoopTimeMs = now
-
-        if (abs(smoothVx) < 25f && abs(smoothVy) < 25f) return hoop
-
-        val dist = if (ball != null) hypot(hoop.x - ball.x, hoop.y - ball.y) else 450f
-        val flightSec = (0.34f + dist / 1450f).coerceIn(0.35f, 0.72f)
-        val minTargetY = if (ball != null) ball.y + 115f else 300f
-
-        val predX = (hoop.x + smoothVx * flightSec).coerceIn(115f, screenW - 115f)
-        val predY = (hoop.y + smoothVy * flightSec).coerceIn(minTargetY, maxY - 40f)
-        return PointF(predX, predY)
+        val route = buildGuideRoute(ball, nextHoop, bombs, w.toFloat(), bombMargin, dropOffset)
+        return SolveResult(ball, nextHoop, bombs, route, minSeenHoopX, maxSeenHoopX, moving, true)
     }
 
     private fun clusterPoints(pts: List<PointF>, distX: Float, distY: Float, minCount: Int): List<Cluster> {
@@ -286,14 +212,13 @@ object DunkSolver {
         return out.filter { it.count >= minCount }
     }
 
-    private fun buildInkAwareRoute(
+    private fun buildGuideRoute(
         ball: PointF?,
         hoop: PointF?,
         bombs: List<PointF>,
         screenW: Float,
         bombMargin: Float,
-        dropOffset: Float,
-        inkPercent: Int
+        dropOffset: Float
     ): List<PointF> {
         if (ball == null || hoop == null) return emptyList()
 
@@ -302,18 +227,12 @@ object DunkSolver {
             hoop.x < ball.x - 18f -> 12f
             else -> 0f
         }
-        var startX = (ball.x + catchBackX).coerceIn(45f, screenW - 45f)
-        var startY = (ball.y + dropOffset).coerceAtMost(hoop.y - 42f)
-        val end = PointF(hoop.x, hoop.y - 26f)
-
-        // Conserve ink if bar is below 55% by starting ramp closer to the mid-fall path
-        if (inkPercent in 14..55) {
-            val trim = ((60 - inkPercent) / 100f).coerceIn(0.12f, 0.35f)
-            startX += (end.x - startX) * trim
-            startY += (end.y - startY) * trim
-        }
+        val startX = (ball.x + catchBackX).coerceIn(45f, screenW - 45f)
+        val startY = (ball.y + dropOffset).coerceAtMost(hoop.y - 42f)
 
         val start = PointF(startX, startY)
+        val end = PointF(hoop.x, hoop.y - 24f)
+
         val pts = ArrayList<PointF>(4)
         pts.add(start)
 
@@ -329,7 +248,6 @@ object DunkSolver {
             val midY = ((start.y + end.y) * 0.5f).coerceIn(start.y + 20f, end.y - 20f)
             pts.add(PointF(safeX, midY))
         } else if (abs(end.x - start.x) > 55f && abs(end.y - start.y) > 120f) {
-            // Gentle flattening curve so ball slows down right above the hoop instead of flying over
             val brakeX = start.x + (end.x - start.x) * 0.72f
             val brakeY = start.y + (end.y - start.y) * 0.84f
             pts.add(PointF(brakeX, brakeY))
