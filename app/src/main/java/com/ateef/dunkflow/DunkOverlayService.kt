@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
-import kotlinx.coroutines.flow.MutableStateFlow
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Canvas
@@ -28,6 +27,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -49,7 +49,9 @@ class DunkOverlayService : Service() {
     @Volatile private var isAutoMode = false
     @Volatile private var isDrawing = false
     @Volatile private var isScanning = false
+    private var isTurbo = true
     private var bombMargin = 105f
+    private var dropOffset = 90f
 
     private var currentSolve: DunkSolver.SolveResult? = null
     private var lastBallX = -1f
@@ -60,7 +62,7 @@ class DunkOverlayService : Service() {
         override fun run() {
             if (!isAutoMode) return
             if (isDrawing || isScanning) {
-                uiHandler.postDelayed(this, 90L)
+                uiHandler.postDelayed(this, 60L)
                 return
             }
             val acc = HoldAccessibilityService.instance
@@ -73,49 +75,56 @@ class DunkOverlayService : Service() {
             isScanning = true
             acc.captureScreenBitmap { bmp ->
                 if (bmp == null || !isAutoMode) {
-                    bmp?.recycle()
+                    try { bmp?.recycle() } catch (_: Throwable) {}
                     isScanning = false
-                    if (isAutoMode) uiHandler.postDelayed(this, 180L)
+                    if (isAutoMode) uiHandler.postDelayed(this, 110L)
                     return@captureScreenBitmap
                 }
                 worker.execute {
                     val res = try {
-                        DunkSolver.analyze(bmp, bombMargin)
+                        DunkSolver.analyze(bmp, bombMargin, dropOffset)
+                    } catch (_: Throwable) {
+                        null
                     } finally {
-                        bmp.recycle()
+                        try { bmp.recycle() } catch (_: Throwable) {}
                     }
                     uiHandler.post {
                         isScanning = false
                         if (!isAutoMode) return@post
-                        currentSolve = res
-                        hudCanvas.invalidate()
+                        val nextScanMs = if (isTurbo) 85L else 140L
+                        if (res != null) {
+                            currentSolve = res
+                            hudCanvas.invalidate()
 
-                        val ball = res.ball
-                        when {
-                            ball == null -> {
-                                statusText.text = "NO BALL"
-                                stableHits = 0
-                            }
-                            res.hoops.isEmpty() -> {
-                                statusText.text = "NO HOOP"
-                                stableHits = 0
-                            }
-                            res.route.size >= 2 -> {
-                                if (abs(ball.x - lastBallX) <= 7f && abs(ball.y - lastBallY) <= 7f) {
-                                    stableHits++
-                                } else {
-                                    lastBallX = ball.x
-                                    lastBallY = ball.y
-                                    stableHits = 1
-                                }
-                                statusText.text = "LOCK $stableHits/2"
-                                if (stableHits >= 2) {
+                            val ball = res.ball
+                            when {
+                                ball == null -> {
+                                    statusText.text = "NO BALL"
                                     stableHits = 0
-                                    triggerDraw(res.route, fromAuto = true)
+                                }
+                                res.hoops.isEmpty() -> {
+                                    statusText.text = "NO HOOP"
+                                    stableHits = 0
+                                }
+                                res.route.size >= 2 -> {
+                                    val neededHits = if (isTurbo) 1 else 2
+                                    if (abs(ball.x - lastBallX) <= 10f && abs(ball.y - lastBallY) <= 10f) {
+                                        stableHits++
+                                    } else {
+                                        lastBallX = ball.x
+                                        lastBallY = ball.y
+                                        stableHits = if (isTurbo) 1 else 0
+                                    }
+                                    statusText.text = "LOCK $stableHits/$neededHits"
+                                    if (stableHits >= neededHits) {
+                                        stableHits = 0
+                                        triggerDraw(res.route, fromAuto = true)
+                                        return@post
+                                    }
                                 }
                             }
                         }
-                        if (isAutoMode) uiHandler.postDelayed(this, 150L)
+                        if (isAutoMode) uiHandler.postDelayed(this, nextScanMs)
                     }
                 }
             }
@@ -123,6 +132,10 @@ class DunkOverlayService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -168,7 +181,7 @@ class DunkOverlayService : Service() {
     private fun startAsForeground() {
         val channelId = "dunk_flow_fast_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(channelId, "Dunk Flow Fast Solver", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(channelId, "Dunk Flow Turbo Solver", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
         }
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -178,8 +191,8 @@ class DunkOverlayService : Service() {
             Notification.Builder(this)
         }
         val notif = builder
-            .setContentTitle("DunkFlowBot Ready")
-            .setContentText("Fast auto-solver active")
+            .setContentTitle("DunkFlowBot Turbo Active")
+            .setContentText("High-speed auto ramp solver")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
 
@@ -195,16 +208,27 @@ class DunkOverlayService : Service() {
         if (isDrawing || route.size < 2) return
         isDrawing = true
         statusText.text = "DRAW!"
-        val ok = acc.drawRampPath(route, durationMs = 140L) {
-            val cooldown = if (fromAuto) 1350L else 250L
+        val strokeMs = if (isTurbo) 145L else 220L
+        val ok = acc.drawRampPath(route, durationMs = strokeMs) {
+            val cooldown = when {
+                !fromAuto -> 200L
+                isTurbo -> 720L
+                else -> 1150L
+            }
             uiHandler.postDelayed({
                 isDrawing = false
-                if (!isAutoMode) statusText.text = "READY"
+                if (isAutoMode) {
+                    uiHandler.removeCallbacks(scanLoop)
+                    uiHandler.post(scanLoop)
+                } else {
+                    statusText.text = "READY"
+                }
             }, cooldown)
         }
         if (!ok) {
             isDrawing = false
-            statusText.text = "FAIL"
+            statusText.text = "RETRY"
+            if (isAutoMode) uiHandler.postDelayed(scanLoop, 100L)
         }
     }
 
@@ -219,28 +243,34 @@ class DunkOverlayService : Service() {
             } catch (_: Exception) {}
             return
         }
-        acc.captureScreenBitmap { bmp ->
-            if (bmp == null) {
-                statusText.text = "CAP ERR"
-                return@captureScreenBitmap
-            }
-            worker.execute {
-                val res = try {
-                    DunkSolver.analyze(bmp, bombMargin)
-                } finally {
-                    bmp.recycle()
+        uiHandler.postDelayed({
+            acc.captureScreenBitmap { bmp ->
+                if (bmp == null) {
+                    statusText.text = "CAP ERR"
+                    return@captureScreenBitmap
                 }
-                uiHandler.post {
-                    currentSolve = res
-                    hudCanvas.invalidate()
-                    if (res.route.size >= 2) {
-                        triggerDraw(res.route, fromAuto = false)
-                    } else {
-                        statusText.text = if (res.ball == null) "NO BALL" else "NO HOOP"
+                worker.execute {
+                    val res = try {
+                        DunkSolver.analyze(bmp, bombMargin, dropOffset)
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        try { bmp.recycle() } catch (_: Throwable) {}
+                    }
+                    uiHandler.post {
+                        if (res != null) {
+                            currentSolve = res
+                            hudCanvas.invalidate()
+                            if (res.route.size >= 2) {
+                                triggerDraw(res.route, fromAuto = false)
+                            } else {
+                                statusText.text = if (res.ball == null) "NO BALL" else "NO HOOP"
+                            }
+                        }
                     }
                 }
             }
-        }
+        }, 200L)
     }
 
     private fun setAutoMode(enable: Boolean) {
@@ -260,9 +290,9 @@ class DunkOverlayService : Service() {
             autoBtn.text = "AUTO: ON"
             autoBtn.setBackgroundColor(Color.parseColor("#00C853"))
             autoBtn.setTextColor(Color.BLACK)
-            statusText.text = "SCAN..."
+            statusText.text = "GO!"
             uiHandler.removeCallbacks(scanLoop)
-            uiHandler.post(scanLoop)
+            uiHandler.postDelayed(scanLoop, 220L)
         } else {
             isAutoMode = false
             uiHandler.removeCallbacks(scanLoop)
@@ -277,32 +307,55 @@ class DunkOverlayService : Service() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(230, 15, 23, 42))
-            setPadding(10, 6, 10, 6)
+            setBackgroundColor(Color.argb(235, 15, 23, 42))
+            setPadding(8, 6, 8, 6)
         }
 
         fun makeBtn(label: String, bg: Int, fg: Int = Color.WHITE): Button {
             return Button(this).apply {
                 text = label
-                textSize = 10.5f
+                textSize = 9.5f
                 setTypeface(null, Typeface.BOLD)
                 setBackgroundColor(bg)
                 setTextColor(fg)
                 minWidth = 0; minimumWidth = 0
                 minHeight = 0; minimumHeight = 0
-                setPadding(14, 10, 14, 10)
+                setPadding(10, 9, 10, 9)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(4, 0, 4, 0) }
+                ).apply { setMargins(2, 0, 2, 0) }
             }
         }
 
         autoBtn = makeBtn("AUTO: OFF", Color.parseColor("#334155"))
         autoBtn.setOnClickListener { setAutoMode(!isAutoMode) }
 
-        val drawBtn = makeBtn("DRAW 1x", Color.parseColor("#0284C7"))
-        drawBtn.setOnClickListener { triggerSingleShot() }
+        val turboBtn = makeBtn("⚡TURBO", Color.parseColor("#F59E0B"), Color.BLACK)
+        turboBtn.setOnClickListener {
+            isTurbo = !isTurbo
+            if (isTurbo) {
+                turboBtn.text = "⚡TURBO"
+                turboBtn.setBackgroundColor(Color.parseColor("#F59E0B"))
+                turboBtn.setTextColor(Color.BLACK)
+            } else {
+                turboBtn.text = "⚡NORM"
+                turboBtn.setBackgroundColor(Color.parseColor("#475569"))
+                turboBtn.setTextColor(Color.WHITE)
+            }
+        }
+
+        val gapBtn = makeBtn("GAP 90", Color.parseColor("#0D9488"))
+        gapBtn.setOnClickListener {
+            dropOffset = when (dropOffset.toInt()) {
+                75 -> 90f
+                90 -> 110f
+                110 -> 130f
+                else -> 75f
+            }
+            gapBtn.text = "GAP ${dropOffset.toInt()}"
+            hudCanvas.invalidate()
+        }
 
         val safeBtn = makeBtn("SAFE 105", Color.parseColor("#7C3AED"))
         safeBtn.setOnClickListener {
@@ -317,17 +370,18 @@ class DunkOverlayService : Service() {
 
         statusText = TextView(this).apply {
             text = "READY"
-            textSize = 10f
+            textSize = 9.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
-            setPadding(8, 0, 8, 0)
+            setPadding(5, 0, 5, 0)
         }
 
         val closeBtn = makeBtn("✕", Color.parseColor("#DC2626"))
         closeBtn.setOnClickListener { stopSelf() }
 
         row.addView(autoBtn)
-        row.addView(drawBtn)
+        row.addView(turboBtn)
+        row.addView(gapBtn)
         row.addView(safeBtn)
         row.addView(statusText)
         row.addView(closeBtn)

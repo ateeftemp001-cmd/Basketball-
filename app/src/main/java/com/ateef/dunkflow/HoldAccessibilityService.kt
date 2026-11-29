@@ -36,12 +36,22 @@ class HoldAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun drawRampPath(points: List<PointF>, durationMs: Long = 140L, onDone: (() -> Unit)? = null): Boolean {
+    fun drawRampPath(
+        points: List<PointF>,
+        durationMs: Long = 145L,
+        onDone: (() -> Unit)? = null
+    ): Boolean {
         if (points.size < 2) return false
         val path = Path().apply {
             moveTo(points[0].x, points[0].y)
             if (points.size == 2) {
-                lineTo(points[1].x, points[1].y)
+                val steps = 8
+                for (s in 1..steps) {
+                    val t = s.toFloat() / steps
+                    val ix = points[0].x + (points[1].x - points[0].x) * t
+                    val iy = points[0].y + (points[1].y - points[0].y) * t
+                    lineTo(ix, iy)
+                }
             } else {
                 for (i in 1 until points.size - 1) {
                     val xc = (points[i].x + points[i + 1].x) * 0.5f
@@ -52,17 +62,21 @@ class HoldAccessibilityService : AccessibilityService() {
                 lineTo(last.x, last.y)
             }
         }
-        val safeMs = durationMs.coerceIn(90L, 600L)
+        val safeMs = durationMs.coerceIn(110L, 600L)
         val stroke = GestureDescription.StrokeDescription(path, 0L, safeMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                onDone?.invoke()
-            }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                onDone?.invoke()
-            }
-        }, null)
+        return try {
+            dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    onDone?.invoke()
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onDone?.invoke()
+                }
+            }, null)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun captureScreenBitmap(onResult: (Bitmap?) -> Unit) {
@@ -76,15 +90,17 @@ class HoldAccessibilityService : AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hwBmp: Bitmap? = null
                         try {
                             val hwBuffer = screenshot.hardwareBuffer
                             val colorSpace = screenshot.colorSpace
-                            val hwBmp = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                            hwBmp = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
                             val softBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
                             hwBmp?.recycle()
                             hwBuffer.close()
                             onResult(softBmp)
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
+                            try { hwBmp?.recycle() } catch (_: Throwable) {}
                             onResult(null)
                         }
                     }
@@ -93,7 +109,7 @@ class HoldAccessibilityService : AccessibilityService() {
                     }
                 }
             )
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             onResult(null)
         }
     }
