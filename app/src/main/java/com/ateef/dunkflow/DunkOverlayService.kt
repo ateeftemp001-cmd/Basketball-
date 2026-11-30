@@ -23,6 +23,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Foreground service that shows the compact, non-focusable SlashPad control bar:
@@ -31,6 +32,7 @@ import android.widget.Toast
 class DunkOverlayService : Service(), HoldAccessibilityService.Listener {
 
     companion object {
+        val isRunning = MutableStateFlow(false)
         private const val CHANNEL_ID = "slashpad_overlay"
         private const val NOTIF_ID = 4101
         private const val ACTION_STOP = "com.ateef.dunkflow.action.STOP_OVERLAY"
@@ -72,6 +74,7 @@ class DunkOverlayService : Service(), HoldAccessibilityService.Listener {
             stopSelf()
             return START_NOT_STICKY
         }
+        isRunning.value = true
         if (bar == null) buildBar()
         HoldAccessibilityService.listener = this
         syncUi()
@@ -79,6 +82,7 @@ class DunkOverlayService : Service(), HoldAccessibilityService.Listener {
     }
 
     override fun onDestroy() {
+        isRunning.value = false
         HoldAccessibilityService.instance?.setAuto(false)
         if (HoldAccessibilityService.listener === this) HoldAccessibilityService.listener = null
         bar?.let {

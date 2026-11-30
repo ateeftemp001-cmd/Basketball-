@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">DunkFlowBot</string>
     <string name="accessibility_service_description">Captures gameplay frames and draws smooth bomb-safe ramps for Dunk Flow.</string>
+    <string name="slashpad_accessibility_description">SlashPad captures the screen and performs touch gestures so the floating AUTO mode can play Gourdfall for you.</string>
 </resources>
