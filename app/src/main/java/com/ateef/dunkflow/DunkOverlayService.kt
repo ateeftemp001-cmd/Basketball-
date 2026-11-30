@@ -27,6 +27,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.concurrent.Executors
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -39,27 +40,107 @@ class DunkOverlayService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var barView: LinearLayout
     private lateinit var padView: SteerPadView
+    private lateinit var autoBtn: Button
     private lateinit var padBtn: Button
     private lateinit var statusText: TextView
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
 
     private var screenW = 1080f
     private var screenH = 2400f
 
+    @Volatile private var isAutoMode = false
+    @Volatile private var isScanning = false
+    @Volatile private var isPausedForTap = false
+
     private var isPadVisible = true
     private var isThumbDown = false
-    private var stepDurationMs = 55L
+    private var stepDurationMs = 50L
     private var wiggleWidth = 48f
 
-    private var steerNormX = 0f
-    private var steerNormY = 0f
+    private var manualSteerX = 0f
+    private var manualSteerY = 0f
+    private var aiSteerX = 0f
+    private var aiSteerY = 0f
+    private var aiIsDodging = false
 
     private var anchorX = 540f
-    private var anchorY = 1350f
+    private var anchorY = 1200f
     private var lastSentX = 540f
-    private var lastSentY = 1350f
+    private var lastSentY = 1200f
     private var wiggleSign = 1f
+    private var chainSteps = 0
+
+    private var modalStreak = 0
+    private var lastAutoTapMs = 0L
+
+    private val scanLoop = object : Runnable {
+        override fun run() {
+            if (!isAutoMode) return
+            if (isScanning || isPausedForTap) {
+                uiHandler.postDelayed(this, 110L)
+                return
+            }
+            val acc = HoldAccessibilityService.instance
+            if (acc == null) {
+                setAutoMode(false)
+                statusText.text = "ACC OFF"
+                return
+            }
+            isScanning = true
+            acc.captureScreenBitmap { bmp ->
+                if (bmp == null || !isAutoMode) {
+                    try { bmp?.recycle() } catch (_: Throwable) {}
+                    isScanning = false
+                    if (isAutoMode) uiHandler.postDelayed(this, 180L)
+                    return@captureScreenBitmap
+                }
+                worker.execute {
+                    val decision = try {
+                        GourdfallAutoBrain.analyze(bmp, anchorX, anchorY)
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        try { bmp.recycle() } catch (_: Throwable) {}
+                    }
+                    uiHandler.post {
+                        isScanning = false
+                        if (!isAutoMode) return@post
+                        if (decision != null) {
+                            if (decision.isModalPopup) {
+                                modalStreak++
+                                aiSteerX = 0f
+                                aiSteerY = 0f
+                                aiIsDodging = false
+                                val now = System.currentTimeMillis()
+                                if (modalStreak >= 4 && now - lastAutoTapMs > 1600L) {
+                                    lastAutoTapMs = now
+                                    val tapY = if (modalStreak >= 14) screenH * 0.72f else screenH * 0.52f
+                                    triggerAutoCardTap(screenW * 0.50f, tapY)
+                                } else {
+                                    statusText.text = "PICK..."
+                                }
+                            } else {
+                                modalStreak = 0
+                                aiSteerX = decision.steerX
+                                aiSteerY = decision.steerY
+                                aiIsDodging = decision.isDodging
+                                if (!isThumbDown) {
+                                    statusText.text = when {
+                                        decision.isDodging -> "DODGE!"
+                                        decision.targetFound -> "HUNT!"
+                                        else -> "AUTO"
+                                    }
+                                }
+                            }
+                        }
+                        if (isAutoMode) uiHandler.postDelayed(this, 130L)
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -76,6 +157,10 @@ class DunkOverlayService : Service() {
         val dm = resources.displayMetrics
         screenW = dm.widthPixels.toFloat()
         screenH = dm.heightPixels.toFloat()
+        anchorX = screenW * 0.50f
+        anchorY = screenH * 0.50f
+        lastSentX = anchorX
+        lastSentY = anchorY
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -98,7 +183,7 @@ class DunkOverlayService : Service() {
         }
         wm.addView(barView, barParams)
 
-        val padSizePx = (185 * dm.density).toInt()
+        val padSizePx = (175 * dm.density).toInt()
         padView = SteerPadView(this)
         val padParams = WindowManager.LayoutParams(
             padSizePx,
@@ -110,15 +195,15 @@ class DunkOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = (36 * dm.density).toInt()
+            y = (32 * dm.density).toInt()
         }
         wm.addView(padView, padParams)
     }
 
     private fun startAsForeground() {
-        val channelId = "gourdfall_wiggle_channel"
+        val channelId = "slashpad_auto_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(channelId, "Auto-Wiggle Steering Pad", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(channelId, "SlashPad Auto-Play", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
         }
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -128,8 +213,8 @@ class DunkOverlayService : Service() {
             Notification.Builder(this)
         }
         val notif = builder
-            .setContentTitle("Auto-Wiggle Pad Ready")
-            .setContentText("Hold & steer inside bottom pad for rapid slashes")
+            .setContentTitle("SlashPad Active")
+            .setContentText("Tap AUTO: ON for hands-free play or hold pad to steer")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
 
@@ -140,12 +225,17 @@ class DunkOverlayService : Service() {
         }
     }
 
-    private fun beginWiggleSteering() {
+    private fun shouldWiggleNow(): Boolean {
+        return !isPausedForTap && (isAutoMode || isThumbDown)
+    }
+
+    private fun startWiggleLoopIfIdle() {
         val acc = HoldAccessibilityService.instance
         if (acc == null) {
             isThumbDown = false
+            setAutoMode(false)
             statusText.text = "ACC OFF"
-            Toast.makeText(this, "Settings > Accessibility > DunkFlowBot ON karo", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Settings > Accessibility > SlashPad ON karo", Toast.LENGTH_LONG).show()
             try {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -154,61 +244,126 @@ class DunkOverlayService : Service() {
             }
             return
         }
-
-        anchorX = screenW * 0.50f
-        anchorY = screenH * 0.56f
-        lastSentX = anchorX
-        lastSentY = anchorY
-        wiggleSign = 1f
-        statusText.text = "SLASH!"
-        runWiggleStep()
+        if (!acc.isGestureBusy) {
+            chainSteps = 0
+            runWiggleStep()
+        }
     }
 
     private fun runWiggleStep() {
-        if (!isThumbDown) return
+        if (!shouldWiggleNow()) return
         val acc = HoldAccessibilityService.instance ?: return
         if (acc.isGestureBusy) {
-            uiHandler.postDelayed({ runWiggleStep() }, 15L)
+            uiHandler.postDelayed({ runWiggleStep() }, 14L)
             return
         }
 
-        val movePerStep = 25f
-        anchorX = (anchorX + steerNormX * movePerStep).coerceIn(screenW * 0.14f, screenW * 0.86f)
-        anchorY = (anchorY + steerNormY * movePerStep).coerceIn(screenH * 0.22f, screenH * 0.70f)
+        val sx = if (isThumbDown) manualSteerX else aiSteerX
+        val sy = if (isThumbDown) manualSteerY else aiSteerY
+        val speedStep = if (!isThumbDown && aiIsDodging) 38f else 25f
 
-        val mag = hypot(steerNormX, steerNormY)
+        anchorX = (anchorX + sx * speedStep).coerceIn(screenW * 0.14f, screenW * 0.86f)
+        anchorY = (anchorY + sy * speedStep).coerceIn(screenH * 0.22f, screenH * 0.68f)
+
+        val mag = hypot(sx, sy)
         val perpX: Float
         val perpY: Float
         if (mag > 0.12f) {
-            perpX = -steerNormY / mag
-            perpY = steerNormX / mag
+            perpX = -sy / mag
+            perpY = sx / mag
         } else {
             perpX = 1f
             perpY = 0f
         }
 
         val nextX = (anchorX + perpX * wiggleWidth * wiggleSign).coerceIn(40f, screenW - 40f)
-        val nextY = (anchorY + perpY * wiggleWidth * wiggleSign).coerceIn(150f, screenH * 0.74f)
+        val nextY = (anchorY + perpY * wiggleWidth * wiggleSign).coerceIn(150f, screenH * 0.72f)
         wiggleSign = -wiggleSign
+
+        val resetChain = chainSteps >= 42
+        if (resetChain) chainSteps = 0 else chainSteps++
 
         val fromPt = PointF(lastSentX, lastSentY)
         val toPt = PointF(nextX, nextY)
         lastSentX = nextX
         lastSentY = nextY
 
-        acc.stepContinuousWiggle(fromPt, toPt, stepDurationMs) {
-            if (isThumbDown) {
+        acc.stepContinuousWiggle(fromPt, toPt, stepDurationMs, resetChain) {
+            if (shouldWiggleNow()) {
                 uiHandler.post { runWiggleStep() }
             }
         }
     }
 
-    private fun endWiggleSteering() {
+    private fun triggerAutoCardTap(tapX: Float, tapY: Float) {
+        val acc = HoldAccessibilityService.instance ?: return
+        isPausedForTap = true
+        statusText.text = "CARD!"
+        acc.stopContinuousWiggle(PointF(lastSentX, lastSentY))
+        uiHandler.postDelayed({
+            acc.tapAt(tapX, tapY) {
+                uiHandler.postDelayed({
+                    isPausedForTap = false
+                    chainSteps = 0
+                    if (shouldWiggleNow()) runWiggleStep()
+                }, 180L)
+            }
+        }, 90L)
+    }
+
+    private fun setAutoMode(enable: Boolean) {
+        if (enable) {
+            if (HoldAccessibilityService.instance == null) {
+                Toast.makeText(this, "Settings > Accessibility > SlashPad ON karo", Toast.LENGTH_LONG).show()
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                } catch (_: Exception) {
+                }
+                return
+            }
+            isAutoMode = true
+            isPausedForTap = false
+            modalStreak = 0
+            anchorX = screenW * 0.50f
+            anchorY = screenH * 0.50f
+            lastSentX = anchorX
+            lastSentY = anchorY
+            autoBtn.text = "AUTO: ON"
+            autoBtn.setBackgroundColor(Color.parseColor("#00C853"))
+            autoBtn.setTextColor(Color.BLACK)
+            statusText.text = "AUTO"
+            uiHandler.removeCallbacks(scanLoop)
+            uiHandler.postDelayed(scanLoop, 180L)
+            startWiggleLoopIfIdle()
+        } else {
+            isAutoMode = false
+            isPausedForTap = false
+            aiSteerX = 0f
+            aiSteerY = 0f
+            aiIsDodging = false
+            uiHandler.removeCallbacks(scanLoop)
+            autoBtn.text = "AUTO: OFF"
+            autoBtn.setBackgroundColor(Color.parseColor("#334155"))
+            autoBtn.setTextColor(Color.WHITE)
+            if (!isThumbDown) {
+                HoldAccessibilityService.instance?.stopContinuousWiggle(PointF(lastSentX, lastSentY))
+                statusText.text = "READY"
+            }
+        }
+    }
+
+    private fun endManualThumb() {
         isThumbDown = false
-        steerNormX = 0f
-        steerNormY = 0f
-        HoldAccessibilityService.instance?.stopContinuousWiggle(PointF(lastSentX, lastSentY))
-        statusText.text = "READY"
+        manualSteerX = 0f
+        manualSteerY = 0f
+        if (!isAutoMode) {
+            HoldAccessibilityService.instance?.stopContinuousWiggle(PointF(lastSentX, lastSentY))
+            statusText.text = "READY"
+        } else {
+            statusText.text = "AUTO"
+        }
     }
 
     private fun buildControlBar(): LinearLayout {
@@ -228,7 +383,7 @@ class DunkOverlayService : Service() {
                 setTextColor(fg)
                 minWidth = 0; minimumWidth = 0
                 minHeight = 0; minimumHeight = 0
-                setPadding(11, 9, 11, 9)
+                setPadding(10, 9, 10, 9)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -236,33 +391,34 @@ class DunkOverlayService : Service() {
             }
         }
 
-        padBtn = makeBtn("PAD: ON", Color.parseColor("#00C853"), Color.BLACK)
+        autoBtn = makeBtn("AUTO: OFF", Color.parseColor("#334155"))
+        autoBtn.setOnClickListener { setAutoMode(!isAutoMode) }
+
+        padBtn = makeBtn("PAD: ON", Color.parseColor("#0284C7"))
         padBtn.setOnClickListener {
             isPadVisible = !isPadVisible
             if (isPadVisible) {
                 padView.visibility = View.VISIBLE
                 padBtn.text = "PAD: ON"
-                padBtn.setBackgroundColor(Color.parseColor("#00C853"))
-                padBtn.setTextColor(Color.BLACK)
+                padBtn.setBackgroundColor(Color.parseColor("#0284C7"))
             } else {
-                endWiggleSteering()
+                endManualThumb()
                 padView.visibility = View.GONE
                 padBtn.text = "PAD: OFF"
-                padBtn.setBackgroundColor(Color.parseColor("#334155"))
-                padBtn.setTextColor(Color.WHITE)
+                padBtn.setBackgroundColor(Color.parseColor("#475569"))
             }
         }
 
         val spdBtn = makeBtn("SPD: FAST", Color.parseColor("#F59E0B"), Color.BLACK)
         spdBtn.setOnClickListener {
             stepDurationMs = when (stepDurationMs) {
-                80L -> 55L
-                55L -> 40L
-                else -> 80L
+                75L -> 50L
+                50L -> 36L
+                else -> 75L
             }
             spdBtn.text = when (stepDurationMs) {
-                80L -> "SPD: NORM"
-                55L -> "SPD: FAST"
+                75L -> "SPD: NORM"
+                50L -> "SPD: FAST"
                 else -> "SPD: MAX"
             }
         }
@@ -288,6 +444,7 @@ class DunkOverlayService : Service() {
         val closeBtn = makeBtn("✕", Color.parseColor("#DC2626"))
         closeBtn.setOnClickListener { stopSelf() }
 
+        row.addView(autoBtn)
         row.addView(padBtn)
         row.addView(spdBtn)
         row.addView(arcBtn)
@@ -298,7 +455,11 @@ class DunkOverlayService : Service() {
 
     override fun onDestroy() {
         isRunning.value = false
-        endWiggleSteering()
+        isAutoMode = false
+        isThumbDown = false
+        uiHandler.removeCallbacks(scanLoop)
+        worker.shutdownNow()
+        HoldAccessibilityService.instance?.stopContinuousWiggle(PointF(lastSentX, lastSentY))
         super.onDestroy()
         listOf(barView, padView).forEach {
             try { wm.removeView(it) } catch (_: Exception) {}
@@ -326,7 +487,7 @@ class DunkOverlayService : Service() {
         }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(190, 226, 232, 240)
-            textSize = 26f
+            textSize = 24f
             textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -352,7 +513,7 @@ class DunkOverlayService : Service() {
             if (!isThumbDown) {
                 canvas.drawText("HOLD & STEER", cx, cy + r * 0.72f, labelPaint)
             }
-            canvas.drawCircle(knobX, knobY, if (isThumbDown) 34f else 26f, knobPaint)
+            canvas.drawCircle(knobX, knobY, if (isThumbDown) 32f else 24f, knobPaint)
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -367,25 +528,26 @@ class DunkOverlayService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     if (dist > maxR + 10f) return false
                     isThumbDown = true
-                    steerNormX = 0f
-                    steerNormY = 0f
+                    manualSteerX = 0f
+                    manualSteerY = 0f
                     knobX = event.x
                     knobY = event.y
+                    statusText.text = "MANUAL"
                     invalidate()
-                    beginWiggleSteering()
+                    startWiggleLoopIfIdle()
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (!isThumbDown) return false
                     if (dist > 10f) {
                         val clamped = min(dist, maxR) / maxR
-                        steerNormX = (dx / dist) * clamped
-                        steerNormY = (dy / dist) * clamped
+                        manualSteerX = (dx / dist) * clamped
+                        manualSteerY = (dy / dist) * clamped
                         knobX = cx + (dx / dist) * min(dist, maxR * 0.82f)
                         knobY = cy + (dy / dist) * min(dist, maxR * 0.82f)
                     } else {
-                        steerNormX = 0f
-                        steerNormY = 0f
+                        manualSteerX = 0f
+                        manualSteerY = 0f
                         knobX = cx
                         knobY = cy
                     }
@@ -395,7 +557,7 @@ class DunkOverlayService : Service() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     knobX = cx
                     knobY = cy
-                    endWiggleSteering()
+                    endManualThumb()
                     invalidate()
                     return true
                 }

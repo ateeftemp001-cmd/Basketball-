@@ -3,9 +3,11 @@ package com.ateef.dunkflow
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.PointF
 import android.os.Build
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 
 class HoldAccessibilityService : AccessibilityService() {
@@ -49,7 +51,8 @@ class HoldAccessibilityService : AccessibilityService() {
     fun stepContinuousWiggle(
         from: PointF,
         to: PointF,
-        durationMs: Long = 55L,
+        durationMs: Long = 52L,
+        resetChain: Boolean = false,
         onStepDone: (Boolean) -> Unit
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -62,7 +65,7 @@ class HoldAccessibilityService : AccessibilityService() {
             lineTo(to.x, to.y)
         }
         try {
-            val prev = activeStroke
+            val prev = if (resetChain) null else activeStroke
             val stroke = if (prev != null) {
                 prev.continueStroke(path, 0L, safeMs, true)
             } else {
@@ -110,6 +113,73 @@ class HoldAccessibilityService : AccessibilityService() {
                 dispatchGesture(gesture, null, null)
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    fun tapAt(x: Float, y: Float, onDone: (() -> Unit)? = null) {
+        activeStroke = null
+        isGestureBusy = true
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 1f, y + 1f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        try {
+            val ok = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    isGestureBusy = false
+                    onDone?.invoke()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    isGestureBusy = false
+                    onDone?.invoke()
+                }
+            }, null)
+            if (!ok) {
+                isGestureBusy = false
+                onDone?.invoke()
+            }
+        } catch (_: Throwable) {
+            isGestureBusy = false
+            onDone?.invoke()
+        }
+    }
+
+    fun captureScreenBitmap(onResult: (Bitmap?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onResult(null)
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hwBmp: Bitmap? = null
+                        try {
+                            val hwBuffer = screenshot.hardwareBuffer
+                            val colorSpace = screenshot.colorSpace
+                            hwBmp = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                            val softBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
+                            hwBmp?.recycle()
+                            hwBuffer.close()
+                            onResult(softBmp)
+                        } catch (_: Throwable) {
+                            try { hwBmp?.recycle() } catch (_: Throwable) {}
+                            onResult(null)
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        onResult(null)
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+            onResult(null)
         }
     }
 }
