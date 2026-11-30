@@ -48,10 +48,10 @@ class HoldAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun stepContinuousWiggle(
+    fun moveFingerTo(
         from: PointF,
         to: PointF,
-        durationMs: Long = 52L,
+        durationMs: Long,
         resetChain: Boolean = false,
         onStepDone: (Boolean) -> Unit
     ) {
@@ -59,7 +59,7 @@ class HoldAccessibilityService : AccessibilityService() {
             onStepDone(false)
             return
         }
-        val safeMs = durationMs.coerceIn(28L, 250L)
+        val safeMs = durationMs.coerceIn(32L, 250L)
         val path = Path().apply {
             moveTo(from.x, from.y)
             lineTo(to.x, to.y)
@@ -98,7 +98,7 @@ class HoldAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun stopContinuousWiggle(at: PointF) {
+    fun liftFinger(at: PointF) {
         val prev = activeStroke
         activeStroke = null
         isGestureBusy = false
@@ -113,37 +113,6 @@ class HoldAccessibilityService : AccessibilityService() {
                 dispatchGesture(gesture, null, null)
             } catch (_: Throwable) {
             }
-        }
-    }
-
-    fun tapAt(x: Float, y: Float, onDone: (() -> Unit)? = null) {
-        activeStroke = null
-        isGestureBusy = true
-        val path = Path().apply {
-            moveTo(x, y)
-            lineTo(x + 1f, y + 1f)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        try {
-            val ok = dispatchGesture(gesture, object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    isGestureBusy = false
-                    onDone?.invoke()
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    isGestureBusy = false
-                    onDone?.invoke()
-                }
-            }, null)
-            if (!ok) {
-                isGestureBusy = false
-                onDone?.invoke()
-            }
-        } catch (_: Throwable) {
-            isGestureBusy = false
-            onDone?.invoke()
         }
     }
 
