@@ -9,9 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Typeface
@@ -21,6 +19,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -28,7 +27,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.flow.MutableStateFlow
-import java.util.concurrent.Executors
+import kotlin.math.hypot
+import kotlin.math.min
 
 class DunkOverlayService : Service() {
 
@@ -37,68 +37,29 @@ class DunkOverlayService : Service() {
     }
 
     private lateinit var wm: WindowManager
-    private lateinit var hudCanvas: SolverCanvasView
     private lateinit var barView: LinearLayout
-    private lateinit var guideBtn: Button
+    private lateinit var padView: SteerPadView
+    private lateinit var padBtn: Button
     private lateinit var statusText: TextView
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
 
-    @Volatile private var isGuideOn = true
-    @Volatile private var isDrawing = false
-    @Volatile private var isScanning = false
-    private var bombMargin = 105f
-    private var dropOffset = 85f
+    private var screenW = 1080f
+    private var screenH = 2400f
 
-    private var currentSolve: DunkSolver.SolveResult? = null
+    private var isPadVisible = true
+    private var isThumbDown = false
+    private var stepDurationMs = 55L
+    private var wiggleWidth = 48f
 
-    private val guideLoop = object : Runnable {
-        override fun run() {
-            if (!isGuideOn) return
-            if (isDrawing || isScanning) {
-                uiHandler.postDelayed(this, 110L)
-                return
-            }
-            val acc = HoldAccessibilityService.instance
-            if (acc == null) {
-                statusText.text = "ACC OFF"
-                uiHandler.postDelayed(this, 600L)
-                return
-            }
-            isScanning = true
-            acc.captureScreenBitmap { bmp ->
-                if (bmp == null || !isGuideOn) {
-                    try { bmp?.recycle() } catch (_: Throwable) {}
-                    isScanning = false
-                    if (isGuideOn) uiHandler.postDelayed(this, 180L)
-                    return@captureScreenBitmap
-                }
-                worker.execute {
-                    val res = try {
-                        DunkSolver.analyze(bmp, bombMargin, dropOffset)
-                    } catch (_: Throwable) {
-                        null
-                    } finally {
-                        try { bmp.recycle() } catch (_: Throwable) {}
-                    }
-                    uiHandler.post {
-                        isScanning = false
-                        if (!isGuideOn) return@post
-                        currentSolve = res
-                        hudCanvas.invalidate()
-                        statusText.text = when {
-                            res == null || !res.isGameplay -> "STANDBY"
-                            res.isMovingHoop -> "MOVING!"
-                            res.route.size >= 2 -> "AIM LOCK"
-                            else -> "SCAN..."
-                        }
-                        if (isGuideOn) uiHandler.postDelayed(this, 130L)
-                    }
-                }
-            }
-        }
-    }
+    private var steerNormX = 0f
+    private var steerNormY = 0f
+
+    private var anchorX = 540f
+    private var anchorY = 1350f
+    private var lastSentX = 540f
+    private var lastSentY = 1350f
+    private var wiggleSign = 1f
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -112,25 +73,16 @@ class DunkOverlayService : Service() {
         startAsForeground()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
+        val dm = resources.displayMetrics
+        screenW = dm.widthPixels.toFloat()
+        screenH = dm.heightPixels.toFloat()
+
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
-
-        hudCanvas = SolverCanvasView(this)
-        val canvasParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
-        wm.addView(hudCanvas, canvasParams)
 
         barView = buildControlBar()
         val barParams = WindowManager.LayoutParams(
@@ -146,13 +98,27 @@ class DunkOverlayService : Service() {
         }
         wm.addView(barView, barParams)
 
-        uiHandler.postDelayed(guideLoop, 250L)
+        val padSizePx = (185 * dm.density).toInt()
+        padView = SteerPadView(this)
+        val padParams = WindowManager.LayoutParams(
+            padSizePx,
+            padSizePx,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (36 * dm.density).toInt()
+        }
+        wm.addView(padView, padParams)
     }
 
     private fun startAsForeground() {
-        val channelId = "dunk_flow_aim_guide"
+        val channelId = "gourdfall_wiggle_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(channelId, "Dunk Flow Aim Guide", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(channelId, "Auto-Wiggle Steering Pad", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
         }
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -162,8 +128,8 @@ class DunkOverlayService : Service() {
             Notification.Builder(this)
         }
         val notif = builder
-            .setContentTitle("DunkFlow Aim-Line Guide Active")
-            .setContentText("Trace glowing line or tap SHOOT 1x")
+            .setContentTitle("Auto-Wiggle Pad Ready")
+            .setContentText("Hold & steer inside bottom pad for rapid slashes")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
 
@@ -174,56 +140,75 @@ class DunkOverlayService : Service() {
         }
     }
 
-    private fun triggerManualOneShot() {
+    private fun beginWiggleSteering() {
         val acc = HoldAccessibilityService.instance
         if (acc == null) {
+            isThumbDown = false
+            statusText.text = "ACC OFF"
             Toast.makeText(this, "Settings > Accessibility > DunkFlowBot ON karo", Toast.LENGTH_LONG).show()
             try {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 })
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
             return
         }
-        val route = currentSolve?.route
-        if (route == null || route.size < 2) {
-            statusText.text = "NO LOCK"
-            return
-        }
-        if (isDrawing) return
-        isDrawing = true
-        statusText.text = "SHOT!"
-        uiHandler.postDelayed({
-            val ok = acc.drawRampPath(route, durationMs = 175L) {
-                uiHandler.postDelayed({
-                    isDrawing = false
-                    statusText.text = "AIM LOCK"
-                }, 260L)
-            }
-            if (!ok) {
-                isDrawing = false
-                statusText.text = "RETRY"
-            }
-        }, 160L)
+
+        anchorX = screenW * 0.50f
+        anchorY = screenH * 0.56f
+        lastSentX = anchorX
+        lastSentY = anchorY
+        wiggleSign = 1f
+        statusText.text = "SLASH!"
+        runWiggleStep()
     }
 
-    private fun toggleGuide() {
-        isGuideOn = !isGuideOn
-        if (isGuideOn) {
-            guideBtn.text = "GUIDE: ON"
-            guideBtn.setBackgroundColor(Color.parseColor("#00C853"))
-            guideBtn.setTextColor(Color.BLACK)
-            uiHandler.removeCallbacks(guideLoop)
-            uiHandler.post(guideLoop)
-        } else {
-            uiHandler.removeCallbacks(guideLoop)
-            currentSolve = null
-            hudCanvas.invalidate()
-            guideBtn.text = "GUIDE: OFF"
-            guideBtn.setBackgroundColor(Color.parseColor("#334155"))
-            guideBtn.setTextColor(Color.WHITE)
-            statusText.text = "PAUSED"
+    private fun runWiggleStep() {
+        if (!isThumbDown) return
+        val acc = HoldAccessibilityService.instance ?: return
+        if (acc.isGestureBusy) {
+            uiHandler.postDelayed({ runWiggleStep() }, 15L)
+            return
         }
+
+        val movePerStep = 25f
+        anchorX = (anchorX + steerNormX * movePerStep).coerceIn(screenW * 0.14f, screenW * 0.86f)
+        anchorY = (anchorY + steerNormY * movePerStep).coerceIn(screenH * 0.22f, screenH * 0.70f)
+
+        val mag = hypot(steerNormX, steerNormY)
+        val perpX: Float
+        val perpY: Float
+        if (mag > 0.12f) {
+            perpX = -steerNormY / mag
+            perpY = steerNormX / mag
+        } else {
+            perpX = 1f
+            perpY = 0f
+        }
+
+        val nextX = (anchorX + perpX * wiggleWidth * wiggleSign).coerceIn(40f, screenW - 40f)
+        val nextY = (anchorY + perpY * wiggleWidth * wiggleSign).coerceIn(150f, screenH * 0.74f)
+        wiggleSign = -wiggleSign
+
+        val fromPt = PointF(lastSentX, lastSentY)
+        val toPt = PointF(nextX, nextY)
+        lastSentX = nextX
+        lastSentY = nextY
+
+        acc.stepContinuousWiggle(fromPt, toPt, stepDurationMs) {
+            if (isThumbDown) {
+                uiHandler.post { runWiggleStep() }
+            }
+        }
+    }
+
+    private fun endWiggleSteering() {
+        isThumbDown = false
+        steerNormX = 0f
+        steerNormY = 0f
+        HoldAccessibilityService.instance?.stopContinuousWiggle(PointF(lastSentX, lastSentY))
+        statusText.text = "READY"
     }
 
     private fun buildControlBar(): LinearLayout {
@@ -251,37 +236,49 @@ class DunkOverlayService : Service() {
             }
         }
 
-        guideBtn = makeBtn("GUIDE: ON", Color.parseColor("#00C853"), Color.BLACK)
-        guideBtn.setOnClickListener { toggleGuide() }
-
-        val shootBtn = makeBtn("SHOOT 1x", Color.parseColor("#0284C7"))
-        shootBtn.setOnClickListener { triggerManualOneShot() }
-
-        val gapBtn = makeBtn("GAP 85", Color.parseColor("#0D9488"))
-        gapBtn.setOnClickListener {
-            dropOffset = when (dropOffset.toInt()) {
-                70 -> 85f
-                85 -> 105f
-                105 -> 125f
-                else -> 70f
+        padBtn = makeBtn("PAD: ON", Color.parseColor("#00C853"), Color.BLACK)
+        padBtn.setOnClickListener {
+            isPadVisible = !isPadVisible
+            if (isPadVisible) {
+                padView.visibility = View.VISIBLE
+                padBtn.text = "PAD: ON"
+                padBtn.setBackgroundColor(Color.parseColor("#00C853"))
+                padBtn.setTextColor(Color.BLACK)
+            } else {
+                endWiggleSteering()
+                padView.visibility = View.GONE
+                padBtn.text = "PAD: OFF"
+                padBtn.setBackgroundColor(Color.parseColor("#334155"))
+                padBtn.setTextColor(Color.WHITE)
             }
-            gapBtn.text = "GAP ${dropOffset.toInt()}"
-            hudCanvas.invalidate()
         }
 
-        val safeBtn = makeBtn("SAFE 105", Color.parseColor("#7C3AED"))
-        safeBtn.setOnClickListener {
-            bombMargin = when (bombMargin.toInt()) {
-                85 -> 105f
-                105 -> 130f
-                else -> 85f
+        val spdBtn = makeBtn("SPD: FAST", Color.parseColor("#F59E0B"), Color.BLACK)
+        spdBtn.setOnClickListener {
+            stepDurationMs = when (stepDurationMs) {
+                80L -> 55L
+                55L -> 40L
+                else -> 80L
             }
-            safeBtn.text = "SAFE ${bombMargin.toInt()}"
-            hudCanvas.invalidate()
+            spdBtn.text = when (stepDurationMs) {
+                80L -> "SPD: NORM"
+                55L -> "SPD: FAST"
+                else -> "SPD: MAX"
+            }
+        }
+
+        val arcBtn = makeBtn("ARC: 48", Color.parseColor("#0D9488"))
+        arcBtn.setOnClickListener {
+            wiggleWidth = when (wiggleWidth.toInt()) {
+                34 -> 48f
+                48 -> 66f
+                else -> 34f
+            }
+            arcBtn.text = "ARC: ${wiggleWidth.toInt()}"
         }
 
         statusText = TextView(this).apply {
-            text = "AIM LOCK"
+            text = "READY"
             textSize = 9.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -291,10 +288,9 @@ class DunkOverlayService : Service() {
         val closeBtn = makeBtn("✕", Color.parseColor("#DC2626"))
         closeBtn.setOnClickListener { stopSelf() }
 
-        row.addView(guideBtn)
-        row.addView(shootBtn)
-        row.addView(gapBtn)
-        row.addView(safeBtn)
+        row.addView(padBtn)
+        row.addView(spdBtn)
+        row.addView(arcBtn)
         row.addView(statusText)
         row.addView(closeBtn)
         return row
@@ -302,85 +298,109 @@ class DunkOverlayService : Service() {
 
     override fun onDestroy() {
         isRunning.value = false
-        isGuideOn = false
-        uiHandler.removeCallbacks(guideLoop)
-        worker.shutdownNow()
+        endWiggleSteering()
         super.onDestroy()
-        listOf(hudCanvas, barView).forEach {
+        listOf(barView, padView).forEach {
             try { wm.removeView(it) } catch (_: Exception) {}
         }
     }
 
-    inner class SolverCanvasView(ctx: Context) : View(ctx) {
-        private val ballPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FF9500")
-            style = Paint.Style.STROKE
-            strokeWidth = 4f
-        }
-        private val hoopPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#00E676")
-            style = Paint.Style.STROKE
-            strokeWidth = 5f
-        }
-        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(140, 0, 230, 118)
-            style = Paint.Style.STROKE
-            strokeWidth = 4f
-            pathEffect = DashPathEffect(floatArrayOf(12f, 10f), 0f)
-        }
-        private val bombPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FF3B30")
-            style = Paint.Style.STROKE
-            strokeWidth = 3.5f
-            pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
-        }
-        private val routeGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(95, 0, 229, 255)
-            style = Paint.Style.STROKE
-            strokeWidth = 18f
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val routePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#00E5FF")
-            style = Paint.Style.STROKE
-            strokeWidth = 6f
-            strokeCap = Paint.Cap.ROUND
-            pathEffect = DashPathEffect(floatArrayOf(18f, 10f), 0f)
-        }
-        private val startDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#00E5FF")
+    inner class SteerPadView(ctx: Context) : View(ctx) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(115, 15, 23, 42)
             style = Paint.Style.FILL
         }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(210, 0, 229, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 4.5f
+        }
+        private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(85, 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(220, 0, 230, 118)
+            style = Paint.Style.FILL
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(190, 226, 232, 240)
+            textSize = 26f
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        private var knobX = -1f
+        private var knobY = -1f
 
         override fun onDraw(canvas: Canvas) {
-            val res = currentSolve ?: return
-            if (!res.isGameplay) return
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val r = min(cx, cy) - 8f
 
-            res.ball?.let { canvas.drawCircle(it.x, it.y, 24f, ballPaint) }
+            if (knobX < 0f || !isThumbDown) {
+                knobX = cx
+                knobY = cy
+            }
 
-            res.hoop?.let { h ->
-                canvas.drawCircle(h.x, h.y, 34f, hoopPaint)
-                if (res.isMovingHoop && res.hoopTrackMaxX > res.hoopTrackMinX) {
-                    canvas.drawLine(res.hoopTrackMinX, h.y, res.hoopTrackMaxX, h.y, trackPaint)
+            canvas.drawCircle(cx, cy, r, bgPaint)
+            canvas.drawCircle(cx, cy, r, ringPaint)
+            canvas.drawLine(cx - r * 0.55f, cy, cx + r * 0.55f, cy, crossPaint)
+            canvas.drawLine(cx, cy - r * 0.55f, cx, cy + r * 0.55f, crossPaint)
+
+            if (!isThumbDown) {
+                canvas.drawText("HOLD & STEER", cx, cy + r * 0.72f, labelPaint)
+            }
+            canvas.drawCircle(knobX, knobY, if (isThumbDown) 34f else 26f, knobPaint)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val maxR = min(cx, cy) - 12f
+            val dx = event.x - cx
+            val dy = event.y - cy
+            val dist = hypot(dx, dy)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (dist > maxR + 10f) return false
+                    isThumbDown = true
+                    steerNormX = 0f
+                    steerNormY = 0f
+                    knobX = event.x
+                    knobY = event.y
+                    invalidate()
+                    beginWiggleSteering()
+                    return true
                 }
-            }
-
-            for (b in res.bombs) {
-                canvas.drawCircle(b.x, b.y, bombMargin, bombPaint)
-            }
-
-            if (res.route.size >= 2) {
-                val p = Path().apply {
-                    moveTo(res.route[0].x, res.route[0].y)
-                    for (i in 1 until res.route.size) {
-                        lineTo(res.route[i].x, res.route[i].y)
+                MotionEvent.ACTION_MOVE -> {
+                    if (!isThumbDown) return false
+                    if (dist > 10f) {
+                        val clamped = min(dist, maxR) / maxR
+                        steerNormX = (dx / dist) * clamped
+                        steerNormY = (dy / dist) * clamped
+                        knobX = cx + (dx / dist) * min(dist, maxR * 0.82f)
+                        knobY = cy + (dy / dist) * min(dist, maxR * 0.82f)
+                    } else {
+                        steerNormX = 0f
+                        steerNormY = 0f
+                        knobX = cx
+                        knobY = cy
                     }
+                    invalidate()
+                    return true
                 }
-                canvas.drawPath(p, routeGlowPaint)
-                canvas.drawPath(p, routePaint)
-                // Bright starting dot showing exact finger touch-down spot
-                canvas.drawCircle(res.route[0].x, res.route[0].y, 13f, startDotPaint)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    knobX = cx
+                    knobY = cy
+                    endWiggleSteering()
+                    invalidate()
+                    return true
+                }
             }
+            return false
         }
     }
 }
